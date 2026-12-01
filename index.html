@@ -1,0 +1,571 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Vanilla JS Microphone to Sheet Music + Solfège</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 980px; margin: 2rem auto; padding: 0 1rem; color: #1a1a1a; }
+    .toolbar { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; margin-bottom: 1rem; background: #f4f6f8; padding: 0.85rem; border-radius: 8px; }
+    button, select, input { padding: 0.5rem 0.85rem; font-size: 0.95rem; border: 1px solid #ccc; border-radius: 6px; background: #fff; }
+    button { cursor: pointer; font-weight: 600; }
+    button.primary { background: #0066cc; color: #fff; border-color: #0066cc; }
+    button.recording { background: #d93025; color: #fff; border-color: #d93025; }
+    label { display: flex; align-items: center; gap: 0.4rem; font-size: 0.9rem; font-weight: 500; }
+    #status { font-weight: 600; margin-left: auto; color: #0066cc; }
+    .canvas-wrap { border: 1px solid #ddd; border-radius: 8px; padding: 1rem; background: #fff; overflow-x: auto; }
+    canvas { display: block; }
+  </style>
+</head>
+<body>
+  <h2>Vanilla JS Microphone to Sheet Music + Solfège</h2>
+
+  <div class="toolbar">
+    <button id="toggleBtn" class="primary">Start Mic</button>
+    <button id="playBtn">Play Sheet</button>
+    <button id="undoBtn">Undo</button>
+    <button id="clearBtn">Clear</button>
+
+    <label>Clef:
+      <select id="clefSelect">
+        <option value="treble">Treble</option>
+        <option value="bass">Bass</option>
+      </select>
+    </label>
+
+    <label>Key:
+      <select id="keySelect">
+        <option value="C">C Major / A Minor</option>
+        <option value="G">G Major (1♯)</option>
+        <option value="D">D Major (2♯)</option>
+        <option value="A">A Major (3♯)</option>
+        <option value="F">F Major (1♭)</option>
+        <option value="Bb">B♭ Major (2♭)</option>
+        <option value="Eb">E♭ Major (3♭)</option>
+      </select>
+    </label>
+
+    <label>Solfège:
+      <select id="solfegeSelect">
+        <option value="movable">Movable-Do (Key-based)</option>
+        <option value="fixed">Fixed-Do (C = Do)</option>
+        <option value="off">Off</option>
+      </select>
+    </label>
+
+    <label>BPM:
+      <input id="bpmInput" type="number" value="100" min="40" max="200" style="width: 60px;" />
+    </label>
+
+    <span id="status">Ready</span>
+  </div>
+
+  <div class="canvas-wrap">
+    <canvas id="scoreCanvas" width="900" height="250"></canvas>
+  </div>
+
+  <script>
+    var canvas = document.getElementById('scoreCanvas');
+    var ctx = canvas.getContext('2d');
+    var toggleBtn = document.getElementById('toggleBtn');
+    var playBtn = document.getElementById('playBtn');
+    var undoBtn = document.getElementById('undoBtn');
+    var clearBtn = document.getElementById('clearBtn');
+    var clefSelect = document.getElementById('clefSelect');
+    var keySelect = document.getElementById('keySelect');
+    var solfegeSelect = document.getElementById('solfegeSelect');
+    var bpmInput = document.getElementById('bpmInput');
+    var statusEl = document.getElementById('status');
+
+    var audioCtx, analyser, mediaStream, rafId;
+    var isListening = false;
+    var recordedNotes = [];
+
+    var activeMidi = null;
+    var noteStartTime = 0;
+    var candidateMidi = null;
+    var candidateFrames = 0;
+
+    var SHARP_NAMES = ['c', 'c#', 'd', 'd#', 'e', 'f', 'f#', 'g', 'g#', 'a', 'a#', 'b'];
+    var FLAT_NAMES  = ['c', 'db', 'd', 'eb', 'e', 'f', 'gb', 'g', 'ab', 'a', 'bb', 'b'];
+    var FLAT_KEYS   = { 'F': true, 'Bb': true, 'Eb': true };
+    var LETTER_INDEX = { 'c': 0, 'd': 1, 'e': 2, 'f': 3, 'g': 4, 'a': 5, 'b': 6 };
+
+    // Chromatic Solfège syllables (sharp-based and flat-based)
+    var SOLFEGE_SHARPS = ['Do', 'Di', 'Re', 'Ri', 'Mi', 'Fa', 'Fi', 'Sol', 'Si', 'La', 'Li', 'Ti'];
+    var SOLFEGE_FLATS  = ['Do', 'Ra', 'Re', 'Me', 'Mi', 'Fa', 'Se', 'Sol', 'Le', 'La', 'Te', 'Ti'];
+
+    // Root pitch class (0-11) for each key signature (for Movable-Do)
+    var KEY_TONIC_PC = {
+      'C':  0,
+      'G':  7,
+      'D':  2,
+      'A':  9,
+      'F':  5,
+      'Bb': 10,
+      'Eb': 3
+    };
+
+    var KEY_SIG_NOTES = {
+      'C':  {},
+      'G':  { f: '#' },
+      'D':  { f: '#', c: '#' },
+      'A':  { f: '#', c: '#', g: '#' },
+      'F':  { b: 'b' },
+      'Bb': { b: 'b', e: 'b' },
+      'Eb': { b: 'b', e: 'b', a: 'b' }
+    };
+
+    var KEY_SIG_POSITIONS = {
+      'treble': {
+        'G':  [{ sym: '♯', step: 8 }],
+        'D':  [{ sym: '♯', step: 8 }, { sym: '♯', step: 5 }],
+        'A':  [{ sym: '♯', step: 8 }, { sym: '♯', step: 5 }, { sym: '♯', step: 9 }],
+        'F':  [{ sym: '♭', step: 4 }],
+        'Bb': [{ sym: '♭', step: 4 }, { sym: '♭', step: 7 }],
+        'Eb': [{ sym: '♭', step: 4 }, { sym: '♭', step: 7 }, { sym: '♭', step: 3 }]
+      },
+      'bass': {
+        'G':  [{ sym: '♯', step: 6 }],
+        'D':  [{ sym: '♯', step: 6 }, { sym: '♯', step: 3 }],
+        'A':  [{ sym: '♯', step: 6 }, { sym: '♯', step: 3 }, { sym: '♯', step: 7 }],
+        'F':  [{ sym: '♭', step: 2 }],
+        'Bb': [{ sym: '♭', step: 2 }, { sym: '♭', step: 5 }],
+        'Eb': [{ sym: '♭', step: 2 }, { sym: '♭', step: 5 }, { sym: '♭', step: 1 }]
+      }
+    };
+
+    function freqToMidi(freq) {
+      return Math.round(12 * Math.log2(freq / 440) + 69);
+    }
+
+    function midiToFreq(midi) {
+      return 440 * Math.pow(2, (midi - 69) / 12);
+    }
+
+    function getSolfegeName(midi, keySig, mode) {
+      var useFlats = Boolean(FLAT_KEYS[keySig]);
+      var syllables = useFlats ? SOLFEGE_FLATS : SOLFEGE_SHARPS;
+      var pitchClass = ((midi % 12) + 12) % 12;
+
+      if (mode === 'movable') {
+        var tonic = KEY_TONIC_PC[keySig] || 0;
+        var relativeIndex = ((pitchClass - tonic) % 12 + 12) % 12;
+        return syllables[relativeIndex];
+      }
+      return syllables[pitchClass];
+    }
+
+    function midiToNoteInfo(midi, keySig, clef) {
+      var useFlats = Boolean(FLAT_KEYS[keySig]);
+      var scale = useFlats ? FLAT_NAMES : SHARP_NAMES;
+      var pitchClass = ((midi % 12) + 12) % 12;
+      var noteStr = scale[pitchClass];
+      var octave = Math.floor(midi / 12) - 1;
+
+      var letter = noteStr.charAt(0);
+      var detectedAcc = noteStr.length > 1 ? noteStr.charAt(1) : null;
+      var keyAcc = KEY_SIG_NOTES[keySig][letter] || null;
+
+      var accidentalSymbol = '';
+      if (detectedAcc !== keyAcc) {
+        if (detectedAcc === '#') accidentalSymbol = '♯';
+        else if (detectedAcc === 'b') accidentalSymbol = '♭';
+        else accidentalSymbol = '♮';
+      }
+
+      var diatonicAbs = octave * 7 + LETTER_INDEX[letter];
+      var bottomLineAbs = (clef === 'bass') ? (2 * 7 + 4) : (4 * 7 + 2);
+      var staffStep = diatonicAbs - bottomLineAbs;
+      var solfege = getSolfegeName(midi, keySig, solfegeSelect.value);
+
+      return {
+        step: staffStep,
+        accidental: accidentalSymbol,
+        label: noteStr.toUpperCase() + octave,
+        solfege: solfege
+      };
+    }
+
+    function quantizeDuration(durationMs, bpm) {
+      var msPerBeat = 60000 / bpm;
+      var rawBeats = durationMs / msPerBeat;
+      if (rawBeats >= 3.0) return { beats: 4, code: 'w' };
+      if (rawBeats >= 1.5) return { beats: 2, code: 'h' };
+      if (rawBeats >= 0.75) return { beats: 1, code: 'q' };
+      return { beats: 0.5, code: '8' };
+    }
+
+    function detectPitch(buf, sampleRate) {
+      var rms = 0;
+      for (var i = 0; i < buf.length; i++) rms += buf[i] * buf[i];
+      if (Math.sqrt(rms / buf.length) < 0.02) return -1;
+
+      var r1 = 0, r2 = buf.length - 1, thres = 0.2;
+      for (var i = 0; i < buf.length / 2; i++) if (Math.abs(buf[i]) < thres) { r1 = i; break; }
+      for (var i = 1; i < buf.length / 2; i++) if (Math.abs(buf[buf.length - i]) < thres) { r2 = buf.length - i; break; }
+
+      var trimmed = buf.slice(r1, r2);
+      var size = trimmed.length;
+      var c = new Array(size).fill(0);
+      for (var i = 0; i < size; i++) {
+        for (var j = 0; j < size - i; j++) c[i] += trimmed[j] * trimmed[j + i];
+      }
+
+      var d = 0;
+      while (c[d] > c[d + 1]) d++;
+      var maxval = -1, maxpos = -1;
+      for (var i = d; i < size; i++) {
+        if (c[i] > maxval) { maxval = c[i]; maxpos = i; }
+      }
+      return maxpos > 0 ? sampleRate / maxpos : -1;
+    }
+
+    function buildMeasures() {
+      var measures = [[]];
+      var currentBeats = 0;
+
+      for (var i = 0; i < recordedNotes.length; i++) {
+        var note = recordedNotes[i];
+        var remaining = note.beats;
+        while (remaining > 0) {
+          var spaceLeft = 4 - currentBeats;
+          var chunk = Math.min(remaining, spaceLeft);
+          var codeMap = { '4': 'w', '2': 'h', '1': 'q', '0.5': '8' };
+
+          measures[measures.length - 1].push({
+            midi: note.midi,
+            beats: chunk,
+            code: codeMap[String(chunk)] || 'q',
+            isRest: false
+          });
+
+          currentBeats += chunk;
+          remaining -= chunk;
+
+          if (currentBeats >= 4) {
+            measures.push([]);
+            currentBeats = 0;
+          }
+        }
+      }
+
+      if (measures.length > 1 && measures[measures.length - 1].length === 0) {
+        measures.pop();
+      }
+
+      var lastMeasure = measures[measures.length - 1];
+      var lastBeats = 0;
+      for (var k = 0; k < lastMeasure.length; k++) {
+        lastBeats += lastMeasure[k].beats;
+      }
+
+      while (lastBeats < 4) {
+        var gap = 4 - lastBeats;
+        if (gap >= 1) {
+          lastMeasure.push({ beats: 1, code: 'qr', isRest: true });
+          lastBeats += 1;
+        } else {
+          lastMeasure.push({ beats: 0.5, code: '8r', isRest: true });
+          lastBeats += 0.5;
+        }
+      }
+
+      return measures;
+    }
+
+    function renderSheetMusic() {
+      var clef = clefSelect.value;
+      var keySig = keySelect.value;
+      var solfegeMode = solfegeSelect.value;
+      var measures = buildMeasures();
+
+      var lineGap = 12;
+      var stepHeight = lineGap / 2;
+      var bottomLineY = 135;
+var topLineY = bottomLineY - 4 * lineGap;
+var measureWidth = 240;
+var headerWidth = 115;
+var totalWidth = Math.max(880, headerWidth + measures.length * measureWidth + 30);
+canvas.width = totalWidth;
+canvas.height = 250;
+ctx.clearRect(0, 0, canvas.width, canvas.height);
+// 1. Staff lines
+ctx.strokeStyle = '#222';
+ctx.lineWidth = 1.2;
+for (var line = 0; line < 5; line++) {
+var y = bottomLineY - line * lineGap;
+ctx.beginPath();
+ctx.moveTo(15, y);
+ctx.lineTo(totalWidth - 15, y);
+ctx.stroke();
+}
+// Left barline
+ctx.beginPath();
+ctx.moveTo(15, topLineY);
+ctx.lineTo(15, bottomLineY);
+ctx.stroke();
+// 2. Clef
+ctx.fillStyle = '#111';
+if (clef === 'treble') {
+ctx.font = '66px serif';
+ctx.fillText('𝄞', 20, bottomLineY + 12);
+} else {
+ctx.font = '50px serif';
+ctx.fillText('𝄢', 22, topLineY + 38);
+}
+// 3. Key Signature
+var keyItems = (KEY_SIG_POSITIONS[clef] && KEY_SIG_POSITIONS[clef][keySig]) || [];
+ctx.font = 'bold 19px serif';
+var cursorX = 64;
+for (var k = 0; k < keyItems.length; k++) {
+var accY = bottomLineY - keyItems[k].step * stepHeight + 6;
+ctx.fillText(keyItems[k].sym, cursorX, accY);
+cursorX += 11;
+}
+// 4. Time Signature (4/4)
+var timeX = Math.max(82, cursorX + 6);
+ctx.font = 'bold 22px Georgia, serif';
+ctx.fillText('4', timeX, topLineY + 20);
+ctx.fillText('4', timeX, topLineY + 44);
+// 5. Measures, Notes, Rests, and Solfège Labels
+var startX = timeX + 32;
+for (var m = 0; m < measures.length; m++) {
+var mStartX = startX + m * measureWidth;
+var notes = measures[m];
+var slotWidth = (measureWidth - 20) / notes.length;
+for (var n = 0; n < notes.length; n++) {
+var item = notes[n];
+var noteX = mStartX + 18 + n * slotWidth;
+if (item.isRest) {
+drawRest(noteX, bottomLineY, lineGap, item.code);
+} else {
+var info = midiToNoteInfo(item.midi, keySig, clef);
+var noteY = bottomLineY - info.step * stepHeight;
+drawLedgerLines(noteX, info.step, bottomLineY, stepHeight);
+if (info.accidental) {
+ctx.font = 'bold 19px serif';
+ctx.fillStyle = '#111';
+ctx.fillText(info.accidental, noteX - 20, noteY + 6);
+}
+drawNote(noteX, noteY, info.step, item.code);
+// Draw Solfège tone label below the staff (and below any low note/stem)
+if (solfegeMode !== 'off') {
+var labelY = Math.max(bottomLineY + 48, noteY + 44);
+ctx.save();
+ctx.font = '600 13px system-ui, sans-serif';
+ctx.fillStyle = '#0066cc';
+ctx.textAlign = 'center';
+ctx.fillText(info.solfege, noteX, labelY);
+ctx.restore();
+}
+}
+}
+// Measure barline
+var barX = mStartX + measureWidth;
+ctx.strokeStyle = '#222';
+ctx.lineWidth = 1.3;
+ctx.beginPath();
+ctx.moveTo(barX, topLineY);
+ctx.lineTo(barX, bottomLineY);
+ctx.stroke();
+// Final double barline
+if (m === measures.length - 1) {
+ctx.lineWidth = 3;
+ctx.beginPath();
+ctx.moveTo(barX + 5, topLineY);
+ctx.lineTo(barX + 5, bottomLineY);
+ctx.stroke();
+}
+}
+}
+function drawLedgerLines(x, step, bottomLineY, stepHeight) {
+ctx.strokeStyle = '#222';
+ctx.lineWidth = 1.2;
+for (var s = -2; s >= step; s -= 2) {
+var ly = bottomLineY - s * stepHeight;
+ctx.beginPath();
+ctx.moveTo(x - 13, ly);
+ctx.lineTo(x + 13, ly);
+ctx.stroke();
+}
+for (var s = 10; s <= step; s += 2) {
+var ly = bottomLineY - s * stepHeight;
+ctx.beginPath();
+ctx.moveTo(x - 13, ly);
+ctx.lineTo(x + 13, ly);
+ctx.stroke();
+}
+}
+function drawNote(x, y, step, code) {
+var isHollow = (code === 'w' || code === 'h');
+ctx.save();
+ctx.translate(x, y);
+ctx.rotate(-0.25);
+ctx.beginPath();
+ctx.ellipse(0, 0, 7.2, 5.2, 0, 0, Math.PI * 2);
+if (isHollow) {
+ctx.lineWidth = 2.2;
+ctx.strokeStyle = '#111';
+ctx.stroke();
+} else {
+ctx.fillStyle = '#111';
+ctx.fill();
+}
+ctx.restore();
+if (code === 'w') return;
+var stemDown = (step >= 4);
+var stemLen = 34;
+var stemX = stemDown ? (x - 6.5) : (x + 6.5);
+var stemEndY = stemDown ? (y + stemLen) : (y - stemLen);
+ctx.strokeStyle = '#111';
+ctx.lineWidth = 1.6;
+ctx.beginPath();
+ctx.moveTo(stemX, y);
+ctx.lineTo(stemX, stemEndY);
+ctx.stroke();
+if (code === '8') {
+ctx.beginPath();
+ctx.moveTo(stemX, stemEndY);
+if (stemDown) {
+ctx.quadraticCurveTo(stemX + 10, stemEndY - 8, stemX + 7, stemEndY - 18);
+} else {
+ctx.quadraticCurveTo(stemX + 10, stemEndY + 8, stemX + 7, stemEndY + 18);
+}
+ctx.stroke();
+}
+}
+function drawRest(x, bottomLineY, lineGap, code) {
+ctx.fillStyle = '#333';
+ctx.strokeStyle = '#333';
+if (code === 'qr') {
+var topY = bottomLineY - 3.2 * lineGap;
+ctx.lineWidth = 2.4;
+ctx.beginPath();
+ctx.moveTo(x - 3, topY);
+ctx.lineTo(x + 4, topY + 9);
+ctx.lineTo(x - 4, topY + 17);
+ctx.lineTo(x + 4, topY + 25);
+ctx.quadraticCurveTo(x - 3, topY + 28, x + 1, topY + 34);
+ctx.stroke();
+} else if (code === '8r') {
+var ry = bottomLineY - 2.3 * lineGap;
+ctx.beginPath();
+ctx.arc(x - 3, ry, 3, 0, Math.PI * 2);
+ctx.fill();
+ctx.lineWidth = 1.8;
+ctx.beginPath();
+ctx.moveTo(x - 2, ry + 1);
+ctx.quadraticCurveTo(x + 3, ry + 2, x + 5, ry - 2);
+ctx.lineTo(x - 1, ry + 15);
+ctx.stroke();
+}
+}
+function commitActiveNote() {
+if (activeMidi === null) return;
+var heldMs = performance.now() - noteStartTime;
+var bpm = Number(bpmInput.value) || 100;
+var quantized = quantizeDuration(heldMs, bpm);
+recordedNotes.push({ midi: activeMidi, beats: quantized.beats, code: quantized.code });
+activeMidi = null;
+renderSheetMusic();
+}
+function updateLoop() {
+var buffer = new Float32Array(analyser.fftSize);
+analyser.getFloatTimeDomainData(buffer);
+var freq = detectPitch(buffer, audioCtx.sampleRate);
+if (freq > 55 && freq < 1200) {
+var midi = freqToMidi(freq);
+var info = midiToNoteInfo(midi, keySelect.value, clefSelect.value);
+var solfegeTag = solfegeSelect.value !== 'off' ? ' [' + info.solfege + ']' : '';
+statusEl.textContent = 'Listening: ' + info.label + solfegeTag + ' (' + freq.toFixed(1) + ' Hz)';
+if (midi === candidateMidi) {
+candidateFrames++;
+if (candidateFrames === 10 && activeMidi !== midi) {
+commitActiveNote();
+activeMidi = midi;
+noteStartTime = performance.now();
+}
+} else {
+candidateMidi = midi;
+candidateFrames = 0;
+}
+} else {
+commitActiveNote();
+candidateMidi = null;
+candidateFrames = 0;
+statusEl.textContent = 'Listening: --';
+}
+if (isListening) rafId = requestAnimationFrame(updateLoop);
+}
+playBtn.addEventListener('click', function() {
+if (recordedNotes.length === 0) return;
+var AudioContextClass = window.AudioContext || window.webkitAudioContext;
+var playbackCtx = new AudioContextClass();
+var bpm = Number(bpmInput.value) || 100;
+var secPerBeat = 60 / bpm;
+var cursor = playbackCtx.currentTime + 0.05;
+for (var i = 0; i < recordedNotes.length; i++) {
+var note = recordedNotes[i];
+var durSec = note.beats * secPerBeat;
+var osc = playbackCtx.createOscillator();
+var gain = playbackCtx.createGain();
+osc.type = 'triangle';
+osc.frequency.setValueAtTime(midiToFreq(note.midi), cursor);
+gain.gain.setValueAtTime(0.001, cursor);
+gain.gain.linearRampToValueAtTime(0.25, cursor + 0.02);
+gain.gain.exponentialRampToValueAtTime(0.001, cursor + durSec * 0.92);
+osc.connect(gain);
+gain.connect(playbackCtx.destination);
+osc.start(cursor);
+osc.stop(cursor + durSec);
+cursor += durSec;
+}
+});
+toggleBtn.addEventListener('click', function() {
+if (!isListening) {
+navigator.mediaDevices.getUserMedia({ audio: true }).then(function(stream) {
+mediaStream = stream;
+var AudioContextClass = window.AudioContext || window.webkitAudioContext;
+audioCtx = new AudioContextClass();
+var source = audioCtx.createMediaStreamSource(mediaStream);
+analyser = audioCtx.createAnalyser();
+analyser.fftSize = 2048;
+source.connect(analyser);
+isListening = true;
+toggleBtn.textContent = 'Stop Mic';
+toggleBtn.classList.remove('primary');
+toggleBtn.classList.add('recording');
+updateLoop();
+});
+} else {
+commitActiveNote();
+isListening = false;
+cancelAnimationFrame(rafId);
+var tracks = mediaStream.getTracks();
+for (var i = 0; i < tracks.length; i++) {
+tracks[i].stop();
+}
+audioCtx.close();
+toggleBtn.textContent = 'Start Mic';
+toggleBtn.classList.remove('recording');
+toggleBtn.classList.add('primary');
+statusEl.textContent = 'Ready';
+}
+});
+undoBtn.addEventListener('click', function() {
+recordedNotes.pop();
+renderSheetMusic();
+});
+clearBtn.addEventListener('click', function() {
+recordedNotes.length = 0;
+renderSheetMusic();
+});
+clefSelect.addEventListener('change', renderSheetMusic);
+keySelect.addEventListener('change', renderSheetMusic);
+solfegeSelect.addEventListener('change', renderSheetMusic);
+renderSheetMusic();
+
+</script>
+</body>
+</html>
+
